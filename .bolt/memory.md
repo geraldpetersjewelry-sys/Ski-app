@@ -32,6 +32,7 @@
 - Supabase backend: schema from scratch; RLS on all tables; email + username + password auth with show/hide toggles; username uniqueness checks on profile edit.
 - Server secrets expected: `AI_API_KEY` for the `ski-ai` Edge Function; optional per-user AI key override in Profile & Settings. Never commit/display secret values.
 - AI provider keys must be Gemini (`AIza...`) or OpenAI (`sk-...`); rejected personal keys fall back to the shared app key and then the server secret.
+- The `ski-ai` Edge Function uses the server-side Google Gen AI and OpenAI SDKs; provider keys must never be exposed in the browser bundle.
 - **AI resilience + research engine**: `ski-ai` retries overloaded Gemini models with backoff, then falls back through backup models; users see a friendly "all models busy" message only in total outage.
 - **Deep Search**: two-pass research engine — plans three search angles, researches in parallel with live web search, cross-checks (agreement/contradiction flags), synthesizes with source list. Slower than Ask mode by design.
 - **Ask mode always does live web search** — replaces Google for news, prices, current events.
@@ -42,7 +43,7 @@
 - Timer alarms: five sounds with picker + test button; persisted in profile preferences.
 - Role system: founder email hardcoded as permanent Founder; admin console for promote/demote/suspend.
 - Deep links: `tiktok://messages` / `snssdk1233://messages`, `tiktok://user/profile/...` with web fallbacks; multi-engine query URL set (Google, DuckDuckGo, Brave, Bing, YouTube, Scholar, Ahmia).
-- Project state: typecheck clean, production build succeeds, `ski-ai` deployed with retry + model fallback + research pipeline.
+- Project state: typecheck and production build pass; deploy `ski-ai` after changes to its Edge Function.
 
 ## Open questions & assumptions
 

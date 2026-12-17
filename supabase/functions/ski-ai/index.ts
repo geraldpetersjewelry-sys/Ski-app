@@ -1,4 +1,6 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import { GoogleGenAI } from "npm:@google/genai@3.11.1";
+import OpenAI from "npm:openai@7.77.0";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -32,28 +34,17 @@ function jsonError(message: string, status = 400, code = "AI_REQUEST_FAILED") {
   });
 }
 
-function extractText(data: unknown): string | null {
-  const d = data as Record<string, unknown>;
-  if (!d) return null;
-  if (typeof d.text === "string") return d.text;
-  if (Array.isArray(d.candidates) && d.candidates.length > 0) {
-    const cand = d.candidates[0] as Record<string, unknown>;
-    const content = cand?.content as Record<string, unknown> | undefined;
-    const parts = content?.parts as Array<Record<string, unknown>> | undefined;
-    if (parts && parts.length > 0 && typeof parts[0].text === "string") {
-      return parts[0].text;
-    }
-  }
-  if (Array.isArray(d.choices) && d.choices.length > 0) {
-    const choice = d.choices[0] as Record<string, unknown>;
-    const message = choice?.message as Record<string, unknown> | undefined;
-    if (message && typeof message.content === "string") return message.content;
-  }
-  return null;
+function toProviderError(err: unknown): ProviderError {
+  const statusValue = err && typeof err === "object" && "status" in err ? err.status : undefined;
+  const status = typeof statusValue === "number" ? statusValue : 0;
+  const message = err instanceof Error ? err.message : "";
+  const credentialRejected = status === 401 || status === 403 ||
+    (status === 400 && /api key.*(invalid|not valid)|invalid api key|permission denied/i.test(message));
+  return new ProviderError("AI provider request failed", status, credentialRejected);
 }
 
 async function callGeminiOnce(
-  apiKey: string,
+  ai: GoogleGenAI,
   model: string,
   messages: ChatMessage[],
   grounding: boolean
@@ -62,34 +53,24 @@ async function callGeminiOnce(
   const contents = messages
     .filter((m) => m.role !== "system")
     .map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] }));
-  const tools = grounding ? [{ google_search: {} }] : undefined;
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents,
-        ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
-        ...(tools ? { tools } : {}),
-        generationConfig: { temperature: 0.7, maxOutputTokens: 1024 },
-      }),
-    }
-  );
-  if (!res.ok) {
-    const errText = await res.text();
-    const invalidKey = res.status === 400 &&
-      /api key.*(invalid|not valid)|invalid api key|permission denied/i.test(errText);
-    throw new ProviderError(
-      `AI provider error (${res.status}): ${errText.slice(0, 300)}`,
-      res.status,
-      invalidKey
-    );
+  try {
+    const response = await ai.models.generateContent({
+      model,
+      contents,
+      config: {
+        ...(system ? { systemInstruction: system } : {}),
+        ...(grounding ? { tools: [{ googleSearch: {} }] } : {}),
+        temperature: 0.7,
+        maxOutputTokens: 1024,
+      },
+    });
+    const text = response.text;
+    if (!text?.trim()) throw new Error("AI provider returned an empty response");
+    return text;
+  } catch (err) {
+    if (err instanceof ProviderError) throw err;
+    throw toProviderError(err);
   }
-  const data = await res.json();
-  const text = extractText(data);
-  if (!text) throw new Error("AI provider returned an empty response");
-  return text;
 }
 
 // Tries each newest model in turn; retries overloaded models once with a
@@ -99,11 +80,12 @@ async function callGemini(
   messages: ChatMessage[],
   grounding: boolean
 ): Promise<string> {
+  const ai = new GoogleGenAI({ apiKey });
   let lastError: Error | null = null;
   for (const model of GEMINI_MODELS) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        return await callGeminiOnce(apiKey, model, messages, grounding);
+        return await callGeminiOnce(ai, model, messages, grounding);
       } catch (err) {
         lastError = err instanceof Error ? err : new Error("Unknown AI error");
         if (err instanceof ProviderError && err.credentialRejected) {
@@ -127,22 +109,22 @@ async function callOpenAICompatible(
   model: string,
   messages: ChatMessage[]
 ): Promise<string> {
-  const res = await fetch(`${baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({ model, messages, temperature: 0.7 }),
-  });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new ProviderError(`AI provider error (${res.status}): ${errText.slice(0, 300)}`, res.status);
+  try {
+    const openai = new OpenAI({ apiKey, baseURL: baseUrl, maxRetries: 0 });
+    const response = await openai.chat.completions.create({
+      model,
+      messages,
+      temperature: 0.7,
+    });
+    const text = response.choices[0]?.message.content;
+    if (typeof text !== "string" || !text.trim()) {
+      throw new Error("AI provider returned an empty response");
+    }
+    return text;
+  } catch (err) {
+    if (err instanceof ProviderError) throw err;
+    throw toProviderError(err);
   }
-  const data = await res.json();
-  const text = extractText(data);
-  if (!text) throw new Error("AI provider returned an empty response");
-  return text;
 }
 
 // Deep Search: plan three search angles, research each with live web search,
@@ -281,11 +263,11 @@ Deno.serve(async (req: Request) => {
     const configuredKeys = [personalKey, sharedKey, serverKey].filter(
       (key): key is string => Boolean(key)
     );
-    const keyCandidates = [...new Set(configuredKeys)].flatMap((key) => {
-      if (key.startsWith("AIza")) return [{ apiKey: key, provider: "gemini" as const }];
-      if (key.startsWith("sk-")) return [{ apiKey: key, provider: "openai" as const }];
-      return [];
-    });
+    const keyCandidates: { apiKey: string; provider: "gemini" | "openai" }[] = [];
+    for (const key of new Set(configuredKeys)) {
+      if (key.startsWith("AIza")) keyCandidates.push({ apiKey: key, provider: "gemini" });
+      else if (key.startsWith("sk-")) keyCandidates.push({ apiKey: key, provider: "openai" });
+    }
 
     if (keyCandidates.length === 0) {
       return configuredKeys.length > 0
