@@ -1,0 +1,4 @@
+project_id = "ski-super-app"
+
+[functions.ski-ai]
+verify_jwt = true
